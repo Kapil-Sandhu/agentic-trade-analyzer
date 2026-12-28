@@ -68,6 +68,14 @@ class VectorizedTAEngine:
         
         return res_boxes, sup_boxes
 
+    @staticmethod
+    def _band(latest, prefix):
+        """Reads a Bollinger column by prefix: its suffix differs between pandas_ta versions."""
+        column = next((c for c in latest.index if str(c).startswith(prefix)), None)
+        if column is None:
+            raise KeyError(f"pandas_ta produced no {prefix} column")
+        return float(latest[column])
+
     def _compute_ta(self, df: pd.DataFrame) -> dict:
         """Applies vectorized TA to a DataFrame and extracts the current active state."""
         if df.empty or len(df) < 200:
@@ -125,8 +133,8 @@ class VectorizedTAEngine:
             
             # Volatility
             "atr_14": float(latest.get("ATRr_14", 0.0)),
-            "bb_upper": float(latest.get("BBU_20_2.0", 0.0)),
-            "bb_lower": float(latest.get("BBL_20_2.0", 0.0)),
+            "bb_upper": self._band(latest, "BBU_20"),
+            "bb_lower": self._band(latest, "BBL_20"),
             "live_price": float(latest["close"]),
             
             # KRS Zones (JSON stringified for Redis Hash storage)
@@ -147,7 +155,7 @@ class VectorizedTAEngine:
     async def _update_standard_timeframes(self, session):
         """Fetches standard OHLCV from Binance and updates Redis."""
         for tf in self.timeframes:
-            params = {"symbol": self.symbol, "interval": tf, "limit": 250} # 250 is enough for 200-EMA
+            params = {"symbol": self.symbol, "interval": tf, "limit": 1000} # A 200-EMA needs several hundred bars to converge; 250 leaves it far off
             
             try:
                 async with session.get(BINANCE_REST_URL, params=params) as response:
@@ -165,8 +173,8 @@ class VectorizedTAEngine:
     async def _update_dollar_bars(self):
         """Pulls the proprietary Dollar Bars from Redis memory and calculates TA."""
         try:
-            # Fetch the last 300 dollar bars from Redis Sorted Set
-            raw_bars = await self.redis.zrevrange("btc_market_state:dollar_bars", 0, 299)
+            # Fetch the last 1000 dollar bars from Redis Sorted Set (a 200-EMA needs the long run-up)
+            raw_bars = await self.redis.zrevrange("btc_market_state:dollar_bars", 0, 999)
             if not raw_bars or len(raw_bars) < 200:
                 return # Not enough live bars formed yet to calculate a 200-EMA
 

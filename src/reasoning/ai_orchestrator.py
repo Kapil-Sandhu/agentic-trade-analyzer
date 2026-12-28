@@ -9,19 +9,23 @@ from redis.asyncio import Redis
 
 # Load Configurations
 load_dotenv(dotenv_path="config/.env")
-api_key = os.getenv("GEMINI_API_KEY")
+# Any OpenAI-compatible model server works. With LLM_BASE_URL unset the bot uses Google Gemini.
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+LLM_BASE_URL = os.getenv("LLM_BASE_URL") or GEMINI_BASE_URL
+LLM_MODEL = os.getenv("LLM_MODEL") or "gemini-3.5-flash-lite"  # Google routes the retired gemini-2.5-flash here
+# The Gemini key is only ever sent to Google; another server gets its own LLM_API_KEY
+LLM_API_KEY = os.getenv("GEMINI_API_KEY") if LLM_BASE_URL == GEMINI_BASE_URL else os.getenv("LLM_API_KEY", "none")
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 
 class MoEOrchestrator:
-    def __init__(self):
-        self.redis = Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-        self.llm_client = AsyncOpenAI(
-            api_key=api_key,
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-        )
-        # Using flash-latest to bypass billing tier restrictions while retaining deep reasoning
-        self.model_name = "gemini-2.5-flash"
+    def __init__(self, store=None, log_dir="data/logs", call_gap_seconds=6.0):
+        self.redis = store or Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+        self.llm_client = AsyncOpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
+        self.model_name = LLM_MODEL
+        self.log_dir = log_dir
+        self.call_gap_seconds = call_gap_seconds  # pause between debate calls, for free-tier rate limits
+        self.tokens_in = self.tokens_out = 0
         print(f"\n[ORCHESTRATOR INIT] Using LLM Model: {self.model_name}")
 
     async def _query_llm(self, system_prompt, user_prompt):
@@ -42,6 +46,9 @@ class MoEOrchestrator:
         while attempt < max_retries:
             try:
                 response = await self.llm_client.chat.completions.create(**kwargs)
+                if response.usage:
+                    self.tokens_in += response.usage.prompt_tokens
+                    self.tokens_out += response.usage.total_tokens - response.usage.prompt_tokens  # includes thinking
                 return response.choices[0].message.content
                 
             except Exception as e:
@@ -87,9 +94,9 @@ class MoEOrchestrator:
         # ROUND 1: Opening Statements
         print(" -> [DEBATE] Round 1: Opening Statements...")
         bull_r1 = await self._query_llm(sys_bull, f"{base_context}\nWrite a detailed, 2-paragraph opening thesis supporting your position. Cite the data.")
-        await asyncio.sleep(6) 
+        await asyncio.sleep(self.call_gap_seconds) 
         bear_r1 = await self._query_llm(sys_bear, f"{base_context}\nWrite a detailed, 2-paragraph opening thesis supporting your position. Cite the data.")
-        await asyncio.sleep(6)
+        await asyncio.sleep(self.call_gap_seconds)
 
         # ROUND 2: Rebuttals (Enforced Counter-Arguments)
         print(" -> [DEBATE] Round 2: Vicious Rebuttals...")
@@ -97,9 +104,9 @@ class MoEOrchestrator:
         bear_r2_prompt = f"{base_context}\n<opponent_argument>\n{bull_r1}\n</opponent_argument>\nYou MUST explicitly counter their argument. Quote their weak points and destroy their logic using the raw data. Write 2 full paragraphs."
         
         bull_r2 = await self._query_llm(sys_bull, bull_r2_prompt)
-        await asyncio.sleep(6)
+        await asyncio.sleep(self.call_gap_seconds)
         bear_r2 = await self._query_llm(sys_bear, bear_r2_prompt)
-        await asyncio.sleep(6)
+        await asyncio.sleep(self.call_gap_seconds)
 
         # ROUND 3: Closing Predictions
         print(" -> [DEBATE] Round 3: Final Predictions...")
@@ -107,7 +114,7 @@ class MoEOrchestrator:
         bear_r3_prompt = f"{base_context}\n<opponent_rebuttal>\n{bull_r2}\n</opponent_rebuttal>\nWrite your absolute final, 1-paragraph conclusion on why your thesis will win despite the opponent's rebuttal."
         
         bull_r3 = await self._query_llm(sys_bull, bull_r3_prompt)
-        await asyncio.sleep(6)
+        await asyncio.sleep(self.call_gap_seconds)
         bear_r3 = await self._query_llm(sys_bear, bear_r3_prompt)
         
         # Compile transcripts
@@ -116,20 +123,26 @@ class MoEOrchestrator:
         
         return bull_transcript, bear_transcript
 
-    def _extract_json_from_response(self, text: str) -> str:
-        """Safely extracts the JSON object using aggressive hunting (bypasses Markdown)."""
-        try:
-            start_idx = text.find('{')
-            end_idx = text.rfind('}')
-            if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-                possible_json = text[start_idx:end_idx+1]
-                json.loads(possible_json)
-                return possible_json
-        except json.JSONDecodeError:
-            pass
-            
+    def _extract_json_from_response(self, text: str, allowed_directions: tuple) -> str:
+        """Returns the last valid decision object in the reply, ignoring any other braces in the scratchpad."""
+        text = text or ""
+        decoder = json.JSONDecoder(strict=False)  # tolerate raw newlines inside strings
+        decision = None
+        for match in re.finditer(r'\{', text):
+            try:
+                candidate, _ = decoder.raw_decode(text, match.start())
+                direction = str(candidate.get("direction", "")).strip().upper()
+                conviction = float(candidate.get("conviction_score"))
+            except (ValueError, TypeError):
+                continue
+            if direction in allowed_directions and 0.0 <= conviction <= 1.0:
+                decision = {**candidate, "direction": direction, "conviction_score": conviction}
+
+        if decision:
+            return json.dumps(decision, ensure_ascii=False)
+
         print(f"\n[PARSE ERROR DEBUG] Raw LLM Output:\n{text}\n")
-        return '{"direction": "NEUTRAL", "conviction_score": 0.0, "reasoning": "Parse Error: Failed to extract valid JSON.", "invalidation_condition": "None"}'
+        return '{"direction": "NEUTRAL", "conviction_score": 0.0, "reasoning": "Parse Error: Failed to extract valid JSON.", "invalidation_condition": "None", "parse_error": true}'
 
     # ==========================================
     # PIPELINE A: ALPHA HUNTER (ENTRY)
@@ -168,7 +181,7 @@ class MoEOrchestrator:
         
         print(" -> [AGENT] Master AI evaluating debate and calculating execution vectors...")
         master_raw = await self._query_llm(sys_prompt, user_prompt)
-        final_json_str = self._extract_json_from_response(master_raw)
+        final_json_str = self._extract_json_from_response(master_raw, ("LONG", "SHORT", "NEUTRAL"))
         
         self._save_transcript("ENTRY", context_raw, ta_report, bull_tx, bear_tx, master_raw, final_json_str)
         return final_json_str
@@ -208,13 +221,13 @@ class MoEOrchestrator:
         
         print(" -> [AGENT] Master AI evaluating debate and computing exit strategy...")
         master_raw = await self._query_llm(sys_prompt, user_prompt)
-        final_json_str = self._extract_json_from_response(master_raw)
+        final_json_str = self._extract_json_from_response(master_raw, ("HOLD", "REDUCE_EXPOSURE", "ABORT"))
         
         self._save_transcript("EXIT", context_raw, ta_report, bull_tx, bear_tx, master_raw, final_json_str)
         return final_json_str
 
     def _save_transcript(self, pipeline_type, context, ta, bull, bear, master, final_json):
-        log_dir = "data/logs"
+        log_dir = self.log_dir
         os.makedirs(log_dir, exist_ok=True)
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
@@ -283,8 +296,9 @@ class MoEOrchestrator:
                     # Pass mandate to deterministic execution layer
                     await self.redis.hset("btc_market_state:ai_mandate", "latest_signal", final_json_str)
                     
-                    # Log telemetry for future fine-tuning
-                    self._log_training_data(context_raw, final_json_str)
+                    # Log telemetry for future fine-tuning (a failed parse is not a real decision)
+                    if not decision.get("parse_error"):
+                        self._log_training_data(context_raw, final_json_str)
                     
                 except json.JSONDecodeError:
                      print("[ERROR] Master AI failed to output valid JSON. Check data/logs/latest_debate.txt")

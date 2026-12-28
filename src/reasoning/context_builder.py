@@ -11,6 +11,11 @@ load_dotenv(dotenv_path="config/.env")
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 
+FLOW_WINDOW_SECONDS = 3600
+MIN_FLOW_BARS = 15          # Fewer 1m bars than this is not enough to call an hourly flow
+FLOW_THRESHOLD_PCT = 5.0    # Net taker flow must reach this % of volume to count as directional
+MAX_PRICE_AGE_SECONDS = 60  # Older than this means nervous_system.py has stopped
+
 # ==========================================
 # 1. THE PYDANTIC AI SCHEMA 
 # ==========================================
@@ -22,7 +27,7 @@ class TechnicalState(BaseModel):
     rsi: float = Field(description="RSI 14 value")
     rsi_condition: str = Field(description="OVERBOUGHT (>70), OVERSOLD (<30), or NEUTRAL")
     macd_histogram: float = Field(description="MACD Histogram value")
-    macd_trend: str = Field(description="BULLISH (Hist > 0) or BEARISH (Hist < 0)")
+    macd_trend: str = Field(description="BULLISH (Hist > 0), BEARISH (Hist < 0) or NEUTRAL")
     trend_structure: str = Field(description="Pre-calculated market regime")
     distance_from_200_ema: float = Field(description="Percentage distance from 200 EMA")
     moving_averages: TrendAverages = Field(description="All calculated SMAs and EMAs")
@@ -30,16 +35,16 @@ class TechnicalState(BaseModel):
     bollinger_upper: float = Field(description="Upper Band (Resistance)")
     bollinger_lower: float = Field(description="Lower Band (Support)")
     atr_14: float = Field(description="Average True Range (Volatility)")
-    nearest_support: float = Field(description="Closest KRS Support level below price")
-    nearest_resistance: float = Field(description="Closest KRS Resistance level above price")
+    nearest_support: float | None = Field(description="Closest KRS Support level below price, null if none")
+    nearest_resistance: float | None = Field(description="Closest KRS Resistance level above price, null if none")
 
 class MarketSummary(BaseModel):
     timestamp_minute: int = Field(description="Current minute timestamp")
     live_price: float = Field(description="Current absolute price of BTC")
-    cvd_1h_trend: str = Field(description="Direction of Cumulative Volume Delta (UP/DOWN/FLAT)")
+    cvd_1h_trend: str = Field(description="Direction of Cumulative Volume Delta (UP/DOWN/FLAT/UNKNOWN)")
     net_volume_delta_1h: float = Field(description="Sum of volume deltas over the last hour")
-    absorption_anomalies_count: int = Field(description="Number of absorption flags fired in the last hour")
-    primary_regime: str = Field(description="Pre-computed dominant flow regime")
+    net_volume_delta_pct_1h: float = Field(description="Net volume delta as a percentage of the hour's total volume")
+    primary_regime: str = Field(description="BULLISH_FLOW, BEARISH_FLOW, NEUTRAL_FLOW, or UNKNOWN if there is too little data")
     ta_1m: TechnicalState
     ta_5m: TechnicalState
     ta_15m: TechnicalState
@@ -51,8 +56,10 @@ class MarketSummary(BaseModel):
 # 2. THE COMPRESSION ENGINE
 # ==========================================
 class ContextBuilder:
-    def __init__(self):
-        self.redis = Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    def __init__(self, store=None, clock=time.time):
+        """A backtest passes its own in-memory store and historical clock; live use needs neither."""
+        self.redis = store or Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+        self.clock = clock
 
     def _round(self, value):
         """Strictly enforces 2 decimal points for clean LLM ingestion."""
@@ -68,13 +75,13 @@ class ContextBuilder:
             return TechnicalState(rsi=50.0, rsi_condition="NEUTRAL", macd_histogram=0.0, macd_trend="NEUTRAL",
                                   trend_structure="UNKNOWN", distance_from_200_ema=0.0, moving_averages=empty_ma, 
                                   bollinger_position="UNKNOWN", bollinger_upper=live_price, bollinger_lower=live_price, 
-                                  atr_14=0.0, nearest_support=0.0, nearest_resistance=float('inf'))
+                                  atr_14=0.0, nearest_support=None, nearest_resistance=None)
             
         rsi = self._round(raw_state.get('rsi_14', 50.0))
         rsi_condition = "OVERBOUGHT" if rsi >= 70 else "OVERSOLD" if rsi <= 30 else "NEUTRAL"
         
         macd_hist = self._round(raw_state.get('macd_hist', 0.0))
-        macd_trend = "BULLISH" if macd_hist > 0 else "BEARISH"
+        macd_trend = "BULLISH" if macd_hist > 0 else "BEARISH" if macd_hist < 0 else "NEUTRAL"
 
         ma = TrendAverages(
             sma_10=self._round(raw_state.get('sma_10', live_price)), sma_20=self._round(raw_state.get('sma_20', live_price)),
@@ -109,11 +116,13 @@ class ContextBuilder:
             else:
                 trend_structure = "CONSOLIDATION (Price clamped near Macro Mean)"
 
-        bb_upper = self._round(raw_state.get('bb_upper', live_price))
-        bb_lower = self._round(raw_state.get('bb_lower', live_price))
+        bb_upper = self._round(raw_state.get('bb_upper', 0.0))
+        bb_lower = self._round(raw_state.get('bb_lower', 0.0))
         atr_14 = self._round(raw_state.get('atr_14', 0.0))
         
-        if live_price >= bb_upper:
+        if bb_upper <= 0 or bb_lower <= 0:
+            bollinger_position = "UNKNOWN"
+        elif live_price >= bb_upper:
             bollinger_position = "AT UPPER BAND (Overextended/Resistance)"
         elif live_price <= bb_lower:
             bollinger_position = "AT LOWER BAND (Oversold/Support)"
@@ -126,30 +135,44 @@ class ContextBuilder:
         except:
             res_zones, sup_zones = [], []
 
-        nearest_res = float('inf')
-        nearest_sup = 0.0
-        
-        for z in res_zones:
-            if z > live_price and z < nearest_res:
-                nearest_res = z
-        for z in sup_zones:
-            if z < live_price and z > nearest_sup:
-                nearest_sup = z
-                
+        nearest_res = min((z for z in res_zones if z > live_price), default=None)
+        nearest_sup = max((z for z in sup_zones if z < live_price), default=None)
+
         return TechnicalState(
             rsi=rsi, rsi_condition=rsi_condition, macd_histogram=macd_hist, macd_trend=macd_trend,
             trend_structure=trend_structure, distance_from_200_ema=dist_200_ema_pct, moving_averages=ma,
             bollinger_position=bollinger_position, bollinger_upper=bb_upper, bollinger_lower=bb_lower,
-            atr_14=atr_14, nearest_support=self._round(nearest_sup), nearest_resistance=self._round(nearest_res if nearest_res != float('inf') else 0.0)
+            atr_14=atr_14, nearest_support=nearest_sup, nearest_resistance=nearest_res
         )
 
-    async def _fetch_and_compress(self):
-        current_minute = int(time.time() // 60)
-        sixty_mins_ago = current_minute - 60
+    @staticmethod
+    def _summarize_flow(raw_history: list[str]) -> tuple[float, float, str, str]:
+        """Returns (net delta, net delta as % of volume, CVD trend, regime). Buying and selling are treated alike."""
+        bars = [json.loads(item) for item in raw_history]
+        net_delta = sum(b.get("net_volume_delta", 0.0) for b in bars)
+        volume = sum(b.get("volume_btc", 0.0) for b in bars)
 
-        raw_history = await self.redis.zrange("btc_market_state:1m_history", start=sixty_mins_ago, end=current_minute, byscore=True)
-        live_price_raw = await self.redis.hget("btc_market_state:live", "current_price")
-        live_price = self._round(live_price_raw) if live_price_raw else 64000.0
+        if len(bars) < MIN_FLOW_BARS or volume <= 0:
+            return net_delta, 0.0, "UNKNOWN", "UNKNOWN"
+
+        delta_pct = net_delta / volume * 100
+        if delta_pct >= FLOW_THRESHOLD_PCT:
+            return net_delta, delta_pct, "UP", "BULLISH_FLOW"
+        if delta_pct <= -FLOW_THRESHOLD_PCT:
+            return net_delta, delta_pct, "DOWN", "BEARISH_FLOW"
+        return net_delta, delta_pct, "FLAT", "NEUTRAL_FLOW"
+
+    async def _fetch_and_compress(self):
+        now = self.clock()
+
+        live = await self.redis.hgetall("btc_market_state:live")
+        if not live or now - float(live.get("updated_at", 0)) > MAX_PRICE_AGE_SECONDS:
+            raise RuntimeError("No fresh BTC price in Redis. Is nervous_system.py running?")
+        live_price = self._round(live["current_price"])
+
+        # 1m bars are scored by their start time in epoch SECONDS
+        raw_history = await self.redis.zrange("btc_market_state:1m_history", start=int(now) - FLOW_WINDOW_SECONDS, end=int(now), byscore=True)
+        net_delta, net_delta_pct, cvd_trend, regime = self._summarize_flow(raw_history)
 
         ta_1m_raw = await self.redis.hgetall("btc_market_state:ta:1m")
         ta_5m_raw = await self.redis.hgetall("btc_market_state:ta:5m")
@@ -158,37 +181,12 @@ class ContextBuilder:
         ta_4h_raw = await self.redis.hgetall("btc_market_state:ta:4h")
         ta_db_raw = await self.redis.hgetall("btc_market_state:ta:dollar_bar")
 
-        total_delta = 0.0
-        anomalies = 0
-        cvd_start = 0.0
-        cvd_end = 0.0
-
-        if raw_history:
-            first_tick = json.loads(raw_history[0])
-            last_tick = json.loads(raw_history[-1])
-            cvd_start = first_tick.get("cvd_close", 0.0)
-            cvd_end = last_tick.get("cvd_close", 0.0)
-            
-            for item in raw_history:
-                data = json.loads(item)
-                total_delta += data.get("net_volume_delta", 0.0)
-                if data.get("flag") == "BULLISH_ABSORPTION":
-                    anomalies += 1
-
-        cvd_trend = "FLAT"
-        if cvd_end > cvd_start + 10: cvd_trend = "UP"
-        elif cvd_end < cvd_start - 10: cvd_trend = "DOWN"
-        
-        regime = "BEARISH_FLOW"
-        if cvd_trend == "UP" and anomalies > 0: regime = "BULLISH_FLOW"
-        elif anomalies >= 3: regime = "HEAVY_ACCUMULATION"
-
         summary = MarketSummary(
-            timestamp_minute=current_minute,
+            timestamp_minute=int(now // 60),
             live_price=live_price,
             cvd_1h_trend=cvd_trend,
-            net_volume_delta_1h=self._round(total_delta),
-            absorption_anomalies_count=anomalies,
+            net_volume_delta_1h=self._round(net_delta),
+            net_volume_delta_pct_1h=self._round(net_delta_pct),
             primary_regime=regime,
             ta_1m=self._extract_ta_state(ta_1m_raw, live_price),
             ta_5m=self._extract_ta_state(ta_5m_raw, live_price),
@@ -205,7 +203,8 @@ class ContextBuilder:
         while True:
             try:
                 clean_json_context = await self._fetch_and_compress()
-                await self.redis.set("ai_context:latest_1h_summary", clean_json_context)
+                # Expires so the AI never trades on an old summary if this service stops
+                await self.redis.set("ai_context:latest_1h_summary", clean_json_context, ex=60)
             except Exception as e:
                 print(f"[ERROR] Context formulation failed: {e}")
             await asyncio.sleep(10)

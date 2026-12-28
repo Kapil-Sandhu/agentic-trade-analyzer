@@ -9,3 +9,9 @@ API - AQ.Ab8RN6IGaL-EK2zTPqpU2PlnxD.txt
 # do not include any txt or pdf files
 # write code below to ignore any other files that may contain sensitive information
 
+
+# Backtest results and Bender job logs
+data/backtests/
+btc-backtest_*.out
+vllm_*.log
+btc_backtest.tar.gz
