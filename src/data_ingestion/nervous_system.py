@@ -105,21 +105,12 @@ class MarketMicrostructureEngine:
             notional_value = price * volume
             side = -1 if is_buyer_maker else 1
             
-            # --- PUSH RAW TICK TO REDIS STREAM FOR ML HUNTER ---
-            tick_payload = {
-                "price": str(price),
-                "volume": str(volume),
-                "timestamp_ms": str(trade_data['E']), 
-                "side": str(side)
-            }
-            # Maxlen 100,000 prevents RAM from overflowing while giving ML plenty of history
-            await self.redis.xadd("btc_market_state:raw_ticks", tick_payload, maxlen=100000)
-
             # ==========================================
             # CLOCK 1: TIME BAR AGGREGATION
             # ==========================================
             if trade_minute > self.current_minute:
-                await self._process_completed_minute_bar()
+                if self.minute_ticks > 0:  # nothing to store if no trade arrived in that minute
+                    await self._process_completed_minute_bar()
                 self.current_minute = trade_minute
 
             if self.minute_open is None: self.minute_open = price
@@ -169,7 +160,7 @@ class MarketMicrostructureEngine:
                 self.bar_cvd += (remaining_volume * side)
                 self.bar_ticks += 1
 
-            await self.redis.hset("btc_market_state:live", "current_price", str(price))
+            await self.redis.hset("btc_market_state:live", mapping={"current_price": str(price), "updated_at": str(time.time())})
             self.message_queue.task_done()
 
     async def _process_completed_minute_bar(self):

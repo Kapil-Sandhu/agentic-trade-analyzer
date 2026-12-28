@@ -79,6 +79,14 @@ class MarketBootstrapper:
         
         return res_boxes, sup_boxes
 
+    @staticmethod
+    def _band(latest, prefix):
+        """Reads a Bollinger column by prefix: its suffix differs between pandas_ta versions."""
+        column = next((c for c in latest.index if str(c).startswith(prefix)), None)
+        if column is None:
+            raise KeyError(f"pandas_ta produced no {prefix} column")
+        return float(latest[column])
+
     def compute_technical_indicators(self, df: pd.DataFrame) -> dict:
         """Applies vectorized TA to a DataFrame and returns the latest state."""
         if df.empty or len(df) < 200:
@@ -132,8 +140,8 @@ class MarketBootstrapper:
             "ema_200": float(latest.get("EMA_200", latest["close"])),
             
             "atr_14": float(latest.get("ATRr_14", 0.0)),
-            "bb_upper": float(latest.get("BBU_20_2.0", 0.0)),
-            "bb_lower": float(latest.get("BBL_20_2.0", 0.0)),
+            "bb_upper": self._band(latest, "BBU_20"),
+            "bb_lower": self._band(latest, "BBL_20"),
             "live_price": float(latest["close"]),
             
             "krs_res_zones": json.dumps(res_zones),
@@ -156,7 +164,7 @@ class MarketBootstrapper:
         print("[BOOTSTRAP] Fetching standard timeframes to warm up Moving Averages...")
         
         for tf in timeframes:
-            data = await self.fetch_klines(session, tf, limit=500)
+            data = await self.fetch_klines(session, tf, limit=1000)
             if not data: continue
             
             df = pd.DataFrame(data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 'close_time', 'quote_asset_volume', 'trades', 'taker_buy_vol', 'taker_buy_quote', 'ignore'])
@@ -186,6 +194,25 @@ class MarketBootstrapper:
                     score = int(row['timestamp']) / 1000
                     await self.redis.zadd("btc_market_state:1m_history", {json.dumps(minute_data): score})
 
+    @staticmethod
+    def build_dollar_bars(minutes, threshold: float) -> list[dict]:
+        """Groups (timestamp_ms, open, high, low, close, volume, quote_volume, taker_buy_volume) minutes into dollar bars."""
+        dollar_bars = []
+        open_ = None
+        high, low, volume, quote, cvd = float('-inf'), float('inf'), 0.0, 0.0, 0.0
+        for ts, o, h, l, c, vol, quote_vol, taker_buy in minutes:
+            if open_ is None: open_ = o
+            high, low = max(high, h), min(low, l)
+            volume += vol
+            quote += quote_vol
+            cvd += 2 * taker_buy - vol  # taker buys minus taker sells
+            if quote >= threshold:
+                dollar_bars.append({'timestamp': ts, 'open': open_, 'high': high, 'low': low,
+                                    'close': c, 'volume': volume, 'cvd': cvd})
+                open_ = high = low = c
+                volume = quote = cvd = 0.0
+        return dollar_bars
+
     async def bootstrap_dollar_bars(self, session):
         """Synthetically reconstructs historical Dollar Bars from 1m data."""
         print("[BOOTSTRAP] Reconstructing historical Microstructure Dollar Bars...")
@@ -202,38 +229,10 @@ class MarketBootstrapper:
         df_1m = pd.DataFrame(all_1m_data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 'close_time', 'quote_asset_volume', 'trades', 'taker_buy_vol', 'taker_buy_quote', 'ignore'])
         df_1m = df_1m.astype(float)
         
-        dollar_bars = []
-        current_bar = {'open': None, 'high': float('-inf'), 'low': float('inf'), 'close': None, 'volume': 0, 'quote_vol': 0, 'cvd': 0}
-        
-        for _, row in df_1m.iterrows():
-            if current_bar['open'] is None: current_bar['open'] = row['open']
-            current_bar['high'] = max(current_bar['high'], row['high'])
-            current_bar['low'] = min(current_bar['low'], row['low'])
-            current_bar['close'] = row['close']
-            
-            current_bar['volume'] += row['volume']
-            current_bar['quote_vol'] += row['quote_asset_volume']
-            
-            taker_buy = row['taker_buy_vol']
-            taker_sell = row['volume'] - taker_buy
-            current_bar['cvd'] += (taker_buy - taker_sell)
-            
-            if current_bar['quote_vol'] >= self.dollar_bar_threshold:
-                bar_data = {
-                    'timestamp': row['timestamp'],
-                    'open': current_bar['open'],
-                    'high': current_bar['high'],
-                    'low': current_bar['low'],
-                    'close': current_bar['close'],
-                    'volume': current_bar['volume'],
-                    'cvd': current_bar['cvd']
-                }
-                dollar_bars.append(bar_data)
-                
-                score_timestamp = float(row['timestamp']) / 1000.0
-                await self.redis.zadd("btc_market_state:dollar_bars", {json.dumps(bar_data): score_timestamp})
-                
-                current_bar = {'open': row['close'], 'high': row['close'], 'low': row['close'], 'close': row['close'], 'volume': 0, 'quote_vol': 0, 'cvd': 0}
+        columns = ['timestamp', 'open', 'high', 'low', 'close', 'volume', 'quote_asset_volume', 'taker_buy_vol']
+        dollar_bars = self.build_dollar_bars(df_1m[columns].itertuples(index=False, name=None), self.dollar_bar_threshold)
+        for bar_data in dollar_bars:
+            await self.redis.zadd("btc_market_state:dollar_bars", {json.dumps(bar_data): bar_data['timestamp'] / 1000.0})
 
         df_db = pd.DataFrame(dollar_bars)
         if not df_db.empty:

@@ -37,23 +37,23 @@ async def monitor():
                 print(f"   -> Time:  {datetime.fromtimestamp(bar['timestamp']).strftime('%H:%M:%S')}")
                 print(f"   -> Close: ${bar['close']:,.2f}")
                 print(f"   -> Vol:   {bar['volume_btc']} BTC")
-                print(f"   -> CVD:   {bar['cvd_close']}")
-                print(f"   -> Ticks: {bar['ticks']}")
+                print(f"   -> CVD:   {bar['net_volume_delta']}")
+                print(f"   -> Ticks: {bar.get('ticks', 'n/a (bootstrapped)')}")
             else:
                 print("   -> Waiting for the clock to hit the top of the minute...")
 
             # 3. Fetch Latest Dollar Bar (Dollar Clock)
             dollar_bars = await redis.zrevrange("btc_market_state:dollar_bars", 0, 0)
             print("\n💰 LATEST DOLLAR BAR:")
-            if dollar_bars:
-                bar = json.loads(dollar_bars[0])
+            bar = json.loads(dollar_bars[0]) if dollar_bars else {}
+            if 'timestamp_end' in bar:  # bootstrapped bars do not carry live flow stats
                 flag = bar.get('regime_flag', 'NONE')
                 flag_str = f"🚨 {flag}" if flag != "NONE" else "✅ NORMAL"
                 
                 print(f"   -> Time:  {datetime.fromtimestamp(bar['timestamp_end']).strftime('%H:%M:%S')} (Duration: {bar['duration_seconds']}s)")
                 print(f"   -> Close: ${bar['close']:,.2f}")
                 print(f"   -> Vol:   {bar['volume_btc']} BTC")
-                print(f"   -> Fast Z: {bar['fast_cvd_mean']} | Slow Z: {bar['slow_cvd_mean']}")
+                print(f"   -> Div Z: {bar['div_z_score']} | Threshold: {bar['dynamic_threshold']}")
                 print(f"   -> State: {flag_str}")
             else:
                 print("   -> Waiting for Dollar threshold to be breached...")

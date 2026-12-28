@@ -29,7 +29,7 @@ async def verify_context_output():
         # Check Core Flow Data
         print(f"\n[ORDER FLOW]")
         print(f"  -> CVD Trend: {data.get('cvd_1h_trend')}")
-        print(f"  -> Anomalies: {data.get('absorption_anomalies_count')}")
+        print(f"  -> Net Delta: {data.get('net_volume_delta_1h')} BTC ({data.get('net_volume_delta_pct_1h')}% of volume)")
         print(f"  -> Regime:    {data.get('primary_regime')}")
         
         print(f"\n[TIMEFRAMES]")
